@@ -21,13 +21,16 @@ pub const pfd = shapes.pfd;
 // -- Loaded functions and launches ------------------------------------------------------------------------------
 
 pub const Functions = struct {
-    attn: [8]cuda.Function,
-    attn_split: [2][8]cuda.Function, // [P 1, P 4][instance]
-    /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+    /// null on the arch-absent load (below sm_90, or the images lack these units): attention refuses at call time
+    attn: ?[8]cuda.Function = null,
+    /// [P 1, P 4][instance]; null on the arch-absent load
+    attn_split: ?[2][8]cuda.Function = null,
+    /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them or on the arch-absent load
     attn_part: ?@import("kernels_attn_part.zig").Set = null,
-    topk: cuda.Function,
-    /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk)
-    topk_b: cuda.Function,
+    /// null on the arch-absent load
+    topk: ?cuda.Function = null,
+    /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk); null on the arch-absent load
+    topk_b: ?cuda.Function = null,
     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
     mhc_coef: cuda.Function,
     mhc_pf: [mhc_pf.instances.len]cuda.Function,
@@ -65,22 +68,32 @@ pub const Functions = struct {
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
 
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
-    pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+    pub fn resolve(m_attn: ?cuda.Module, m_topk: ?cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: ?cuda.Module, optin: u32) !Functions {
         var f: Functions = undefined;
-        inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
-        inline for (f.attn, 0..) |fun, i| {
-            if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+        if (m_attn) |m| {
+            var fa: [8]cuda.Function = undefined;
+            inline for (0..8) |i| fa[i] = try m.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
+            inline for (fa, 0..) |fun, i| {
+                if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+            }
+            var fs: [2][8]cuda.Function = undefined;
+            inline for (.{ 1, 4 }, 0..) |p, pi| inline for (0..8) |i| {
+                const name = attn.splitSymbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0, p);
+                fs[pi][i] = try m.function(name);
+                if (!try fitShared(fs[pi][i], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
+            };
+            f.attn = fa;
+            f.attn_split = fs;
         }
-        inline for (.{ 1, 4 }, 0..) |p, pi| inline for (0..8) |i| {
-            const name = attn.splitSymbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0, p);
-            f.attn_split[pi][i] = try m_attn.function(name);
-            if (!try fitShared(f.attn_split[pi][i], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
-        };
-        f.attn_part = try @import("kernels_attn_part.zig").load(m_attn, optin);
-        f.topk = try m_topk.function(topk.symbol);
-        if (!try fitShared(f.topk, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
-        f.topk_b = try m_topk_b.function(topk.symbol_b);
-        if (!try fitShared(f.topk_b, topk.symbol_b, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+        if (m_topk) |m| {
+            f.topk = try m.function(topk.symbol);
+            if (!try fitShared(f.topk.?, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+        }
+        if (m_topk_b) |m| {
+            f.topk_b = try m.function(topk.symbol_b);
+            if (!try fitShared(f.topk_b.?, topk.symbol_b, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+        }
+        f.attn_part = if (m_attn) |m| try @import("kernels_attn_part.zig").load(m, optin) else null; // the partial-tile twins: absent on the arch-absent load too
         inline for (.{ false, true }, 0..) |tail, ti| inline for (0..mhc.instances.len) |i| {
             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
         };
@@ -297,7 +310,11 @@ pub const Ops = struct {
         args.add(a);
         const hb: usize = @intCast(attn.tiles(a.H)); // a 24-head share: a partial last tile, scratch over scratchHeads(H)
         const R: usize = @intCast(a.R);
-        const set: @import("kernels_attn_part.zig").Set = if (@rem(a.H, attn.BMQ) == 0) .{ .one = o.f.attn, .split = o.f.attn_split } else o.f.attn_part orelse return error.Unsupported;
+        if (o.f.attn == null or o.f.attn_split == null) return error.DeepSeekRequiresSm90; // the arch-absent load (below sm_90)
+        const set: @import("kernels_attn_part.zig").Set = if (@rem(a.H, attn.BMQ) == 0)
+            .{ .one = o.f.attn.?, .split = o.f.attn_split.? }
+        else
+            o.f.attn_part orelse return error.Unsupported; // a fatbin built before the partial-tile twins
         switch (split) {
             0 => try o.go(set.one[i], .{ attn.NCH, hb, R }, attn.NT, attn.SMEM, null, &args),
             1 => try o.go(set.split[0][i], .{ attn.NCH, hb, R }, attn.NT, attn.splitSmem(1), null, &args),
@@ -308,12 +325,12 @@ pub const Ops = struct {
 
     /// dsv41_topk_run_cuda: `jobs` 1-2 selections, R rows, CL CTAs a cluster, ept entries a thread.
     pub fn topK(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
-        return o.topKOf(o.f.topk, a, jobs, R, CL, ept);
+        return o.topKOf(o.f.topk orelse return error.DeepSeekRequiresSm90, a, jobs, R, CL, ept);
     }
 
     /// topk_b.cu (TF_DSV41_INDEX_BOUND): topK's launch of the row-bounded twin (the same args and bytes).
     pub fn topKB(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
-        return o.topKOf(o.f.topk_b, a, jobs, R, CL, ept);
+        return o.topKOf(o.f.topk_b orelse return error.DeepSeekRequiresSm90, a, jobs, R, CL, ept);
     }
 
     fn topKOf(o: Ops, f: cuda.Function, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {

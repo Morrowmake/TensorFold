@@ -73,18 +73,23 @@ pub const Kernels = struct {
     dense: dense.Functions,
     ops: ops.Functions,
     sms: usize,
+    /// attention and top-k are present (sm_90+ device with their images built); false on the arch-absent load
+    has_core: bool,
 
     /// Loads every module and resolves every instance the launches can use.
     pub fn load(ctx: *const cuda.Context) !Kernels {
-        if (try ctx.capability() < 90) return error.DeepSeekRequiresSm90;
         if (!available) return error.BuiltWithoutKernels;
+        // the arch-absent load: below sm_90, or the images were built without these units' SM targets
+        const core = (try ctx.capability()) >= 90 and images.attn.len != 0 and images.topk.len != 0 and images.topk_b.len != 0;
         const d = ctx.d;
         var k: Kernels = undefined;
+        k.has_core = core;
         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
         var loaded: usize = 0;
         errdefer for (k.mods[0..loaded]) |*m| m.unload();
         for (list, 0..) |img, i| {
+            if (!core and (i == 7 or i == 8 or i == 29)) continue; // attention, top-k, topk_b: not loaded on the arch-absent load
             k.mods[i] = try cuda.Module.load(d, img);
             loaded += 1;
         }
@@ -94,7 +99,7 @@ pub const Kernels = struct {
         k.exl3 = try exl3.Functions.resolve(k.mods[0], k.mods[1], k.mods[2], k.mods[3], k.mods[19], k.mods[24], k.mods[26], k.mods[28], optin);
         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
         const m = k.mods;
-        k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+        k.ops = try ops.Functions.resolve(if (core) m[7] else null, if (core) m[8] else null, m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], if (core) m[29] else null, optin);
         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
         try k.loadLin2(d, blk: {
             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
@@ -117,7 +122,10 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         if (k.dense.lin2) |*l| l.module.unload();
-        for (&k.mods) |*m| m.unload();
+        for (&k.mods, 0..) |*m, i| {
+            if (!k.has_core and (i == 7 or i == 8 or i == 29)) continue; // never loaded on the arch-absent load
+            m.unload();
+        }
     }
 
     /// The routed-expert launches on one stream.
