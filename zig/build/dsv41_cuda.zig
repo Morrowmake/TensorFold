@@ -23,6 +23,10 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, file: []const u8,
 /// `module` with the runtime, kernel and family modules at `optimize`.
 pub fn moduleAt(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, file: []const u8, images: bool) *std.Build.Module {
     const cuda = runtimeAt(b, target, optimize, images);
+    return assemble(b, target, optimize, file, cuda, kernelsModuleAt(b, target, optimize, cuda, images));
+}
+/// The family's kernel module over the runtime `cuda`: real images when `images`, compile-only ones otherwise.
+pub fn kernelsModuleAt(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, images: bool) *std.Build.Module {
     const opts = b.addOptions();
     opts.addOption(bool, "with_kernels", images);
     opts.addOption(u32, "family_scope", 41);
@@ -31,13 +35,17 @@ pub fn moduleAt(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     dk.addOptions("dsv41_kernel_options", opts);
     const empty = b.addWriteFiles().add("compile-only-dsv41.fatbin", "SYNTHETIC-COMPILE-ONLY");
     for (units.units ++ units.optional) |k| dk.addAnonymousImport(b.fmt("dsv41_fatbin_{s}", .{k.name}), .{ .root_source_file = empty });
-    return assemble(b, target, optimize, file, cuda, dk);
+    return dk;
 }
 /// The family's root `file` over the runtime `cuda` and kernel module `dk`, every family module at `optimize`.
 pub fn assemble(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, file: []const u8, cuda: *std.Build.Module, dk: *std.Build.Module) *std.Build.Module {
     const m = shared.moduleAt(b, target, optimize, file);
     m.addImport("cuda", cuda);
     m.addImport("dsv41_kernels", dk);
+    // config.zig and engram_host.zig import these by name (hy4-flash roots the same two files as modules, so the
+    // family's own graph keeps one instance of each per compilation; the native server shares hy4's, see engines()).
+    m.addImport("config_number", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config_number.zig"), .target = target, .optimize = optimize }));
+    m.addImport("engram_hash_core", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize }));
     const tp = @import("tp.zig").module(b, target, optimize, cuda);
     m.addImport("tp", tp);
     m.addImport("kv", @import("dsv41_state.zig").kvModuleAt(b, target, optimize, cuda, tp));

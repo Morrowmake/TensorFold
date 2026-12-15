@@ -68,6 +68,10 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const canon = canonModule(b, target, optimize);
     const verbs = @import("tp.zig").verbsModule(b, target, optimize);
     const glm = glmCudaShared(b, target, optimize, cuda, core, lanes, heat, api, canon, verbs);
+    // deepseek_v41's config_number.zig and engram_hash.zig, one instance each for the compilation: hy4-flash's served
+    // module and the dsv41 serve engine (both import them by name) must not root the files twice.
+    const cfg_num = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config_number.zig"), .target = target, .optimize = optimize });
+    const engram_hash = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize });
     const mod = b.createModule(.{
         .root_source_file = b.path("zig/src/native/cuda.zig"),
         .target = target,
@@ -89,6 +93,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
             .{ .name = "qwen3_cuda", .module = qwen3Module(b, target, optimize, cuda, core, lanes, api) },
             .{ .name = "minimax_m3_cuda", .module = @import("minimax_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "qwen35", .module = qwen35 },
+            .{ .name = "dsv41", .module = @import("dsv41_serve.zig").engineModule(b, target, optimize, cuda, core, lanes, api, glm.import_table.get("tp").?, cfg_num, engram_hash, canon) },
             .{ .name = "kolibri1", .module = @import("kolibri.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "gemma4_cuda", .module = @import("gemma4_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "spark25", .module = @import("spark25.zig").module(b, target, optimize, cuda, core, lanes) },
@@ -98,7 +103,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
             .{ .name = "dory", .module = @import("dory.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "dots_mocr_cuda", .module = @import("dots_mocr_cuda.zig").module(b, target, optimize, cuda, core, lanes, @import("cuda_dense.zig").module(b, target, optimize, cuda, core, lanes)) },
             .{ .name = "muse_spark", .module = @import("muse.zig").moduleOver(b, target, optimize, cuda, core, lanes, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)) },
-            .{ .name = "hy4_flash_fp8", .module = @import("hy4_flash_fp8.zig").moduleShared(b, target, optimize, cuda, core, lanes, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs), api) },
+            .{ .name = "hy4_flash_fp8", .module = @import("hy4_flash_fp8.zig").moduleShared(b, target, optimize, cuda, core, lanes, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs), api, cfg_num, engram_hash) },
             .{ .name = "ricursive_cuda", .module = @import("ricursive_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
         },
     });

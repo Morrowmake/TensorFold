@@ -107,7 +107,7 @@ test "the release tokenizer decodes ids to tokenizers' text exactly, whole and a
 }
 
 const json = @import("json");
-const template = @import("template.zig");
+const template = @import("dsv41_chat");
 
 fn imageText(ctx: ?*anyopaque, _: json.Value) []const u8 {
     const s: *const []const u8 = @ptrCast(@alignCast(ctx.?));

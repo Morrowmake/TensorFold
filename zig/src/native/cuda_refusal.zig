@@ -1,9 +1,14 @@
 //! What the native CUDA server refuses before any device work: flags no CUDA family serves, and --drafter per family.
 const std = @import("std");
 const api = @import("engine_api");
+const platform = @import("sys");
 const nemotron = @import("nemotron");
 const qwen35 = @import("qwen35");
-pub const deepseek_release_message = "DeepSeek-V4.1 is not served by this release's CUDA server; its whole-model gate is #827";
+
+/// DeepSeek's whole-model opt-in (TF_EXPERIMENTAL=deepseek): the family's serve engine guards its own assets with the same refusal.
+fn deepseekRefusal(model_type: []const u8) ?[]const u8 {
+    return platform.experimental.refusal(model_type, platform.getenv("TF_EXPERIMENTAL"));
+}
 const glm_model_type = "glm5_next"; // GLM-5.3-Flash's (glm.cuda_native.model_type): its Options take mtp_confidence
 
 pub const Targets = struct { built_sm: ?u32, sms: []const u32 };
@@ -67,7 +72,7 @@ pub fn backend(o: api.Open) ?[]const u8 {
         if (o.tp != 1 or o.rank != 0) return "SenseNova Loop does not support pipeline stages or tensor-parallel ranks";
     }
     if (std.mem.eql(u8, o.model_type, "deepseek_v4") or std.mem.eql(u8, o.model_type, "deepseek_v41"))
-        return deepseek_release_message;
+        if (deepseekRefusal(o.model_type)) |why| return why;
     const qwen_mtp = std.mem.eql(u8, o.model_type, "qwen3_5") or std.mem.eql(u8, o.model_type, "qwen3_5_moe");
     if (o.mtp_drafts) |n| {
         if (qwen_mtp) {

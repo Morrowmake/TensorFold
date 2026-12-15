@@ -8,7 +8,10 @@ pub fn addImportsAt(b: *std.Build, m: *std.Build.Module, target: std.Build.Resol
     const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const json = b.createModule(.{ .root_source_file = b.path("zig/src/server/json.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const fixtures = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/fixtures/serve/fixtures.zig"), .target = target, .optimize = optimize });
-    const serve = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/serve/root.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "json", .module = json }, .{ .name = "tokenizer", .module = tokenizer }, .{ .name = "lanes", .module = lanes }, .{ .name = "dsv41_serve_fixtures", .module = fixtures } } });
+    // serve/root.zig reads the chat template as the `dsv41_chat` module (the native server roots the same file there):
+    // one template.zig instance per compilation.
+    const chat = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/serve/template.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "json", .module = json }} });
+    const serve = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/serve/root.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "json", .module = json }, .{ .name = "tokenizer", .module = tokenizer }, .{ .name = "lanes", .module = lanes }, .{ .name = "dsv41_serve_fixtures", .module = fixtures }, .{ .name = "dsv41_chat", .module = chat } } });
     m.addImport("lanes", lanes);
     m.addImport("json", json);
     m.addImport("tokenizer", tokenizer);

@@ -89,12 +89,21 @@ pub fn addTo(
     if (!m.import_table.contains("living")) m.addImport("living", b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = target, .optimize = optimize, .link_libc = true }));
     const j = json(b, target, optimize);
     m.addImport("json", j);
-    m.addImport("dsv41_chat", b.createModule(.{
+    const chat = b.createModule(.{
         .root_source_file = b.path("zig/src/families/deepseek_v41/serve/template.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "json", .module = j }},
-    }));
+    });
+    m.addImport("dsv41_chat", chat);
+    // the registry's DeepSeek serve engine shares the server's json and chat template — one analysis of each file
+    // (serve/root.zig reads the template as the `dsv41_chat` module, see dsv41_draft.zig's addImportsAt)
+    if (if (m.import_table.get("native_engines")) |engines| engines.import_table.get("dsv41") else null) |dsv41| {
+        if (dsv41.import_table.get("dsv41_serve")) |serve| {
+            serve.addImport("json", j);
+            serve.addImport("dsv41_chat", chat);
+        }
+    }
     m.addImport("uocr_chat", b.createModule(.{ .root_source_file = b.path("zig/src/families/uocr/chat.zig"), .target = target, .optimize = optimize }));
     // the engines' own ZONOS3 family when the build has one (a file belongs to one module), else its host half alone
     if (if (m.import_table.get("native_engines")) |engines| engines.import_table.get("zonos3") else null) |zonos3| {

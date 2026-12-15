@@ -11,6 +11,7 @@ const family_options = @import("cuda_options.zig");
 pub const follow = @import("cuda_follow.zig").follow;
 const lfm2 = @import("lfm2.zig");
 const qwen35 = @import("qwen35");
+const dsv41 = @import("dsv41");
 const Allocator = std.mem.Allocator;
 pub const budget = @import("cuda_memory.zig");
 const lane_backend = @import("cuda_bound.zig");
@@ -171,6 +172,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return null;
     }
     if (std.mem.eql(u8, o.model_type, "qwen3")) return @import("cuda_qwen3.zig").open(a, gpa, io, o, problem, budget, windows);
+    // the family's own serve engine: its refusal (the opt-in, again), its asset gate and its load decide from here
+    if (std.mem.eql(u8, o.model_type, "deepseek_v4") or std.mem.eql(u8, o.model_type, "deepseek_v41"))
+        return dsv41.open(a, gpa, io, o, problem);
     switch (try open_family.special(a, gpa, io, o, problem)) {
         .not_mine => {},
         .opened => |engine| return engine,
