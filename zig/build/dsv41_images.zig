@@ -6,7 +6,11 @@ pub const Images = struct { units: [list.units.len]std.Build.LazyPath, optional:
 /// The images `images` resolved in this build, for the installable pair (dsv41_serve.zig); null without a source.
 pub var built: ?*const Images = null;
 pub fn images(b: *std.Build, nvcc: ?[]const u8, prebuilt: ?[]const u8) ?*const Images {
-    const step = b.step("fatbins-dsv41", "Build or install the complete family images, sm_121 only");
+    return imagesSm(b, nvcc, prebuilt, "121");
+}
+/// `sm`: the SASS target ("121" default; "80" for the GA100 rigs, min_sm permitting).
+pub fn imagesSm(b: *std.Build, nvcc: ?[]const u8, prebuilt: ?[]const u8, sm: []const u8) ?*const Images {
+    const step = b.step("fatbins-dsv41", b.fmt("Build or install the complete family images, sm_{s} only", .{sm}));
     const result = b.allocator.create(Images) catch @panic("OOM");
     if (prebuilt) |dir| {
         for (list.units, &result.units) |unit, *path| {
@@ -23,8 +27,8 @@ pub fn images(b: *std.Build, nvcc: ?[]const u8, prebuilt: ?[]const u8) ?*const I
         }
     } else if (nvcc) |compiler| {
         const version = b.addSystemCommand(&.{ compiler, "--version" }).captureStdOut(.{});
-        for (list.units, &result.units) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, "121");
-        for (list.optional, &result.optional) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, "121");
+        for (list.units, &result.units) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, sm);
+        for (list.optional, &result.optional) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, sm);
     } else {
         step.dependOn(&b.addFail("fatbins-dsv41 needs -Ddsv41-nvcc=PATH or -Ddsv41-fatbins=DIR").step);
         return null;

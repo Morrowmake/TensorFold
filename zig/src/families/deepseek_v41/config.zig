@@ -316,8 +316,10 @@ pub const Config = struct {
     }
 };
 
-const numberText = @import("config_number.zig").numberText;
-pub const unsigned = @import("config_number.zig").unsigned;
+// `config_number` is a module import, not a relative one: the native server's graph roots this file's neighbour for
+// hy4-flash too, and one file may live in one module per compilation (hy4_flash/config.zig does the same).
+const numberText = @import("config_number").numberText;
+pub const unsigned = @import("config_number").unsigned;
 
 fn intAs(comptime T: type, v: std.json.Value) !T {
     const n = unsigned(u64, v) catch return error.BadConfig;

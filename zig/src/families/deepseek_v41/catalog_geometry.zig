@@ -11,11 +11,11 @@ fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
 pub fn operators(f: dk.ops.Functions) void {
     const o = dk.ops;
     for (f.attn) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
-    for (f.attn_split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
+    for (f.attn_split, 0..) |row, pi| for (row) |fun| if (fun) |g| note(g, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
     if (f.attn_part) |s| for (s.one) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
-    if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
+    if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| if (fun) |g| note(g, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
-    note(f.topk_b, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+    if (f.topk_b) |tb| note(tb, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
     note(f.mhc_coef, o.mhc.NT, 0, 1);
     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);

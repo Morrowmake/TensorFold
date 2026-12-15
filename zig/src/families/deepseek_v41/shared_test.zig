@@ -4,6 +4,7 @@ test {
     _ = @import("engram_tables.zig");
     _ = @import("engram_shared_test.zig");
     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_rows_test.zig");
+    if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("e4m3_fp16_test.zig");
     if (@import("builtin").os.tag == .macos) _ = @import("engram_rows_darwin_test.zig");
     if (@import("builtin").os.tag == .linux) _ = @import("engram_dio_test.zig");
     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_pack_test.zig");

@@ -66,6 +66,8 @@ __device__ int block_scan(int v, int* ws, int* total) {
     return pre;
 }
 
+__global__ void __launch_bounds__(NT, 1) topk_kernel(Args a);
+#if __CUDA_ARCH__ >= 900
 __global__ void __launch_bounds__(NT, 1) topk_kernel(Args a) {
     cg::cluster_group cl = cg::this_cluster();
     const Job J = blockIdx.z == 0 ? a.job[0] : a.job[1];        // (no dynamic indexing: no local memory)
@@ -229,6 +231,211 @@ __global__ void __launch_bounds__(NT, 1) topk_kernel(Args a) {
     if (rank == 0)
         for (int i = total + tid; i < J.k; i += NT) orow[i] = -1;
 }
+#else
+// sm_80 (GA100) has no thread-block clusters: the same radix select runs in one CTA streaming the
+// row in chunks of SL entries (the cluster kernel's rank order). Each chunk re-computes its images
+// into img[]; the histograms accumulate over every chunk, so the digit decisions, the prefix, the
+// ties' quota and the picks in scan order come out as the cluster kernel's, bit for bit. The cost
+// is re-streaming the scores for the images (four passes plus count and write) - the perf cell.
+__global__ void __launch_bounds__(NT, 1) topk_kernel(Args a) {
+    const Job J = blockIdx.z == 0 ? a.job[0] : a.job[1];
+    const int r = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
+    extern __shared__ uint32_t img[];                            // one chunk's SL images (0: missing)
+    __shared__ int hist[2][256];
+    __shared__ int tot[256];
+    __shared__ int ws[2 * NW];
+    __shared__ int dec[4];
+    const int SL = NT * J.ept, n = J.nk;
+    const int chunks = (n + SL - 1) / SL;
+    const int q = a.pos64 ? static_cast<int>(static_cast<const long long*>(a.pos)[r])
+                          : static_cast<const int*>(a.pos)[0] + r;
+    const int nvis = (q + 1) / a.ratio;
+    if (tid == 0 && J.cnt) J.cnt[r] = 0;
+    const float* srow = J.s + static_cast<long long>(r) * J.ss;
+    const int* crow = J.cand ? J.cand + static_cast<long long>(r) * J.cs : nullptr;
+    uint32_t prefix = 0, pmask = 0;
+    int above = 0, quota_mode = 0;                               // 0: every match selected; 1: equal images capped
+    for (int p = 0; p < 4; ++p) {
+        int* h = hist[p & 1];
+        if (tid < 256) h[tid] = 0;
+        __syncthreads();
+        const int shift = 24 - 8 * p;
+        for (int c = 0; c < chunks; ++c) {                       // chunk c: the cluster's rank-c slice
+            const int lo = c * SL, cn = max(0, min(SL, n - lo));
+            for (int i = tid; i < SL; i += NT) {                 // images, coalesced
+                const int e = lo + i;
+                uint32_t u = 0;
+                if (i < cn) {
+                    if (J.mode == 2) {                           // block e: max over its visible members, newest +inf
+                        float m = 0.f;
+                        for (int j = 0; j < a.bs; ++j) {
+                            const int p = e * a.bs + j;
+                            const float v = p < nvis ? srow[p] : -INFINITY;
+                            m = j ? fmaxf(m, v) : v;
+                        }
+                        if (e == (nvis - 1) / a.bs) m = INFINITY;
+                        if (e * a.bs < nvis) u = image(m);
+                    } else if (J.mode == 3) {
+                        if (crow[e / a.bs] >= 0) u = image(srow[e]);
+                    } else {
+                        u = image(srow[e]);
+                    }
+                }
+                img[i] = u;
+            }
+            __syncthreads();
+            for (int i0 = 0; i0 < SL; i0 += NT) {                // this pass's digits into the histogram
+                const uint32_t v = img[i0 + tid];
+                const bool m = v != 0 && (v & pmask) == prefix;
+                const unsigned act = __ballot_sync(FULL, m);
+                if (m) {
+                    const int d = (v >> shift) & 255;
+                    const unsigned peers = __match_any_sync(act, d);
+                    if (lane == __ffs(peers) - 1) atomicAdd(&h[d], __popc(peers));
+                }
+            }
+            __syncthreads();
+        }
+        if (tid < 256) tot[tid] = h[tid];                        // one rank: the cluster's summed histogram
+        __syncthreads();
+        if (tid < 32) {                                          // suffix sums over 256 digits, 8 a lane; the digit
+            int loc[8], run = 0;
+            for (int x = 7; x >= 0; --x) { run += tot[lane * 8 + x]; loc[x] = run; }
+            int suf = run;                                       // inclusive suffix over lanes >= this one
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_down_sync(FULL, suf, o);
+                if (lane + o < 32) suf += y;
+            }
+            const int after = suf - run;                         // lanes above this one
+            int best = -1, bge = 0;
+            for (int x = 7; x >= 0; --x)
+                if (best < 0 && above + after + loc[x] >= J.k) { best = lane * 8 + x; bge = after + loc[x]; }
+            const unsigned has = __ballot_sync(FULL, best >= 0);
+            const int src = has ? 31 - __clz(has) : 0;
+            const int dg = __shfl_sync(FULL, best, src), ge = __shfl_sync(FULL, bge, src);
+            const int all = __shfl_sync(FULL, suf, 0);
+            if (lane == 0) { dec[0] = dg; dec[1] = ge; dec[2] = all; }
+        }
+        __syncthreads();
+        const int dg = dec[0], ge = dec[1], all = dec[2];
+        if (p == 0 && all <= J.k) break;                         // every valid entry (prefix / mask stay 0)
+        const int hd = tot[dg];
+        above += ge - hd;
+        prefix |= static_cast<uint32_t>(dg) << shift;
+        pmask |= 255u << shift;
+        if (above + hd == J.k) break;                            // the prefix's entries complete the top K
+        if (p == 3) quota_mode = 1;                              // ties at the K-th image: the first ones win
+    }
+    // classify: 2 above (selected), 1 equal (selected up to the quota, in scan order), 0 out --
+    // streaming the row in entry order, the cluster's rank order with one rank.
+    int gt = 0, eq = 0;
+    for (int c = 0; c < chunks; ++c) {
+        const int lo = c * SL, cn = max(0, min(SL, n - lo));
+        for (int i = tid; i < SL; i += NT) {
+            const int e = lo + i;
+            uint32_t u = 0;
+            if (i < cn) {
+                if (J.mode == 2) {
+                    float m = 0.f;
+                    for (int j = 0; j < a.bs; ++j) {
+                        const int p = e * a.bs + j;
+                        const float v = p < nvis ? srow[p] : -INFINITY;
+                        m = j ? fmaxf(m, v) : v;
+                    }
+                    if (e == (nvis - 1) / a.bs) m = INFINITY;
+                    if (e * a.bs < nvis) u = image(m);
+                } else if (J.mode == 3) {
+                    if (crow[e / a.bs] >= 0) u = image(srow[e]);
+                } else {
+                    u = image(srow[e]);
+                }
+            }
+            img[i] = u;
+        }
+        __syncthreads();
+        const int e0 = tid * J.ept;
+        for (int x = 0; x < J.ept; ++x) {
+            const uint32_t v = img[e0 + x];
+            if (v == 0) continue;
+            const uint32_t mv = v & pmask;
+            gt += mv > prefix;
+            eq += mv == prefix;
+        }
+        __syncthreads();
+    }
+    int tgt, teq;
+    block_scan(eq, ws, &teq);
+    block_scan(gt, ws, &tgt);
+    const int need = J.k - above;                                // equal images to take (quota mode)
+    const int quota = quota_mode ? max(0, min(teq, need)) : teq; // one rank: the cluster's slice share
+    const int total = tgt + quota;
+    // write: per chunk the cluster's semantics. A thread owns ept consecutive entries, so the block
+    // scan in thread order is the chunk's entry order -- the scans live INSIDE the chunk loop and the
+    // equal prefix / output offset carry across chunks as block totals (every thread sums the same).
+    int* orow = J.out + static_cast<long long>(r) * J.os;
+    int vis = 0, o_base = 0, eq_carry = 0;
+    for (int c = 0; c < chunks; ++c) {
+        const int lo = c * SL, cn = max(0, min(SL, n - lo));
+        for (int i = tid; i < SL; i += NT) {
+            const int e = lo + i;
+            uint32_t u = 0;
+            if (i < cn) {
+                if (J.mode == 2) {
+                    float m = 0.f;
+                    for (int j = 0; j < a.bs; ++j) {
+                        const int p = e * a.bs + j;
+                        const float v = p < nvis ? srow[p] : -INFINITY;
+                        m = j ? fmaxf(m, v) : v;
+                    }
+                    if (e == (nvis - 1) / a.bs) m = INFINITY;
+                    if (e * a.bs < nvis) u = image(m);
+                } else if (J.mode == 3) {
+                    if (crow[e / a.bs] >= 0) u = image(srow[e]);
+                } else {
+                    u = image(srow[e]);
+                }
+            }
+            img[i] = u;
+        }
+        __syncthreads();
+        const int e0 = tid * J.ept;
+        int wgt = 0, weq = 0;
+        for (int x = 0; x < J.ept; ++x) {
+            const uint32_t v = img[e0 + x];
+            if (v == 0) continue;
+            const uint32_t mv = v & pmask;
+            wgt += mv > prefix;
+            weq += mv == prefix;
+        }
+        int ceq, tsel;
+        const int pre_eq = block_scan(weq, ws, &ceq);
+        const int sel = wgt + max(0, min(weq, quota - (eq_carry + pre_eq)));
+        int er = eq_carry + pre_eq;
+        eq_carry += ceq;
+        int o = o_base + block_scan(sel, ws, &tsel);
+        o_base += tsel;
+        for (int x = 0; x < J.ept; ++x) {
+            const uint32_t v = img[e0 + x];
+            if (v == 0) continue;
+            const uint32_t mv = v & pmask;
+            bool s = mv > prefix;
+            if (!s && mv == prefix) { s = er < quota; ++er; }
+            if (!s) continue;
+            const int e = lo + e0 + x;
+            const int pp = J.mode == 3 ? crow[e / a.bs] * a.bs + e % a.bs : e;
+            orow[o++] = pp;
+            vis += pp < nvis;
+        }
+        __syncthreads();
+    }
+    if (J.cnt) {
+        int tv;
+        block_scan(vis, ws, &tv);
+        if (tid == 0 && tv) atomicAdd(J.cnt + r, tv);
+    }
+    for (int i = total + tid; i < J.k; i += NT) orow[i] = -1;
+}
+#endif
 
 // Shared memory a CTA for ``ept`` entries a thread (the images; the rest is static).
 inline size_t smem(int ept) { return static_cast<size_t>(NT) * ept * 4; }

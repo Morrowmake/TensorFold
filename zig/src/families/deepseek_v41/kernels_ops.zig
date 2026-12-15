@@ -22,12 +22,16 @@ pub const pfd = shapes.pfd;
 
 pub const Functions = struct {
     attn: [8]cuda.Function,
-    attn_split: [2][8]cuda.Function, // [P 1, P 4][instance]
+    attn_split: [2][8]?cuda.Function, // [P 1, P 4][instance]; null on sm_80: the variant is an sm_90 cluster kernel (PR-5)
     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
     attn_part: ?@import("kernels_attn_part.zig").Set = null,
     topk: cuda.Function,
-    /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk)
-    topk_b: cuda.Function,
+    /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk); null on sm_80, whose fatbin is empty
+    /// (the TF_DSV41_INDEX_BOUND knob refuses at load naming the knob)
+    topk_b: ?cuda.Function = null,
+    /// the device's compute capability (8.0 = 80): attention and top-k run the sm_80 fallback bodies
+    /// below sm_90; everything else needs sm_90
+    cap: u32 = 90,
     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
     mhc_coef: cuda.Function,
     mhc_pf: [mhc_pf.instances.len]cuda.Function,
@@ -65,22 +69,36 @@ pub const Functions = struct {
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
 
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
-    pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+    pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: ?cuda.Module, optin: u32, cap: u32) !Functions {
         var f: Functions = undefined;
+        f.cap = cap;
         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
         inline for (f.attn, 0..) |fun, i| {
             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
         }
-        inline for (.{ 1, 4 }, 0..) |p, pi| inline for (0..8) |i| {
-            const name = attn.splitSymbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0, p);
-            f.attn_split[pi][i] = try m_attn.function(name);
-            if (!try fitShared(f.attn_split[pi][i], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
-        };
-        f.attn_part = try @import("kernels_attn_part.zig").load(m_attn, optin);
+        if (cap >= 90) {
+            inline for (.{ 1, 4 }, 0..) |p, pi| {
+                inline for (0..8) |i| {
+                    const name = attn.splitSymbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0, p);
+                    f.attn_split[pi][i] = try m_attn.function(name);
+                    if (!try fitShared(f.attn_split[pi][i].?, name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
+                }
+            }
+        } else {
+            for (&f.attn_split) |*row| {
+                for (row) |*slot| {
+                    slot.* = null;
+                }
+            }
+        }
+        f.attn_part = try @import("kernels_attn_part.zig").load(m_attn, optin, cap);
         f.topk = try m_topk.function(topk.symbol);
         if (!try fitShared(f.topk, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
-        f.topk_b = try m_topk_b.function(topk.symbol_b);
-        if (!try fitShared(f.topk_b, topk.symbol_b, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+        if (m_topk_b) |mb| {
+            const tb = try mb.function(topk.symbol_b);
+            if (!try fitShared(tb, topk.symbol_b, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+            f.topk_b = tb;
+        } else f.topk_b = null;
         inline for (.{ false, true }, 0..) |tail, ti| inline for (0..mhc.instances.len) |i| {
             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
         };
@@ -297,11 +315,15 @@ pub const Ops = struct {
         args.add(a);
         const hb: usize = @intCast(attn.tiles(a.H)); // a 24-head share: a partial last tile, scratch over scratchHeads(H)
         const R: usize = @intCast(a.R);
+        if (split != 0 and o.f.cap < 90) {
+            std.log.scoped(.dsv41).err("TF_DSV41_ATTN_SPLIT: the split attention is an sm_90 (cluster) kernel; unset the knob on sm_80", .{});
+            return error.AttnSplitRequiresSm90;
+        }
         const set: @import("kernels_attn_part.zig").Set = if (@rem(a.H, attn.BMQ) == 0) .{ .one = o.f.attn, .split = o.f.attn_split } else o.f.attn_part orelse return error.Unsupported;
         switch (split) {
             0 => try o.go(set.one[i], .{ attn.NCH, hb, R }, attn.NT, attn.SMEM, null, &args),
-            1 => try o.go(set.split[0][i], .{ attn.NCH, hb, R }, attn.NT, attn.splitSmem(1), null, &args),
-            4 => try o.go(set.split[1][i], .{ attn.NCH * 4, hb, R }, attn.NT, attn.splitSmem(4), .{ .x = 4 }, &args),
+            1 => try o.go(set.split[0][i].?, .{ attn.NCH, hb, R }, attn.NT, attn.splitSmem(1), null, &args),
+            4 => try o.go(set.split[1][i].?, .{ attn.NCH * 4, hb, R }, attn.NT, attn.splitSmem(4), .{ .x = 4 }, &args),
             else => return error.Unsupported,
         }
     }
@@ -312,15 +334,18 @@ pub const Ops = struct {
     }
 
     /// topk_b.cu (TF_DSV41_INDEX_BOUND): topK's launch of the row-bounded twin (the same args and bytes).
+    /// sm_80 refuses: its fatbin is empty, the load's knob refusal names TF_DSV41_INDEX_BOUND.
     pub fn topKB(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
-        return o.topKOf(o.f.topk_b, a, jobs, R, CL, ept);
+        return o.topKOf(o.f.topk_b orelse return error.TopkBRequiresSm90, a, jobs, R, CL, ept);
     }
 
     fn topKOf(o: Ops, f: cuda.Function, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
         if (R < 1 or jobs < 1 or jobs > 2 or CL < 1 or CL > topk.MAXCL or ept < 1 or ept > topk.MAXEPT) return error.Shape;
+        // sm_80 has no clusters (PR-5): one CTA streams the row and makes the cluster kernel's picks
+        const cl: usize = if (o.f.cap >= 90) CL else 1;
         var args: cuda.Args = .{};
         args.add(a);
-        try o.go(f, .{ CL, R, jobs }, topk.NT, topk.smem(ept), .{ .x = dim(CL) }, &args);
+        try o.go(f, .{ cl, R, jobs }, topk.NT, topk.smem(ept), if (cl > 1) .{ .x = dim(cl) } else null, &args);
     }
 
     /// dsv41_mhc_run_cuda (`fn32`: fn is fp32); `a.spin` >= 0 R1's parallel tail, `a.defer` 1 leaves coefs to mhcCoef.

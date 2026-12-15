@@ -7,8 +7,8 @@ pub const units = [_]cuda_build.Kernel{
     .{ .name = "dsv41_linear", .src = "exl3_block/linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // tensorfold_exl3_linear_v4
     .{ .name = "dsv41_x3seg", .src = "exl3_block/x3seg", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // tf_dsv41_x3seg_v3
     .{ .name = "dsv41_dense3", .src = "exl3_block/dense3", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // tf_dsv41_dense3_v1
-    .{ .name = "dsv41_attn", .src = "deepseek_v41/attn_cuda", .min_sm = 90, .flags = &.{ "-O3", "--fmad=false" } }, // tf_dsv41_attn_cuda_v1
-    .{ .name = "dsv41_topk", .src = "deepseek_v41/topk_cuda", .min_sm = 90, .flags = &.{ "-O3", "--fmad=false" } }, // tf_dsv41_attn_cuda_v1
+    .{ .name = "dsv41_attn", .src = "deepseek_v41/attn_cuda", .flags = &.{ "-O3", "--fmad=false" } }, // tf_dsv41_attn_cuda_v1 (sm_80 fallback body: PR-5)
+    .{ .name = "dsv41_topk", .src = "deepseek_v41/topk_cuda", .flags = &.{ "-O3", "--fmad=false" } }, // tf_dsv41_attn_cuda_v1 (sm_80 fallback body: PR-5)
     .{ .name = "dsv41_mhc", .src = "deepseek_v41/mhc_cuda", .flags = &.{ "-O3", "--fmad=false" } }, // tf_dsv41_mhc_cuda_v1
     .{ .name = "dsv41_mhc_pf", .src = "deepseek_v41/mhc_pf", .flags = &.{ "-O3", "--fmad=false" } }, // tf_dsv41_mhc_pf_v1
     .{ .name = "dsv41_router_gemv", .src = "deepseek_v41/router_gemv", .flags = &.{"-O3"} }, // tf_dsv41_router_gemv_v2

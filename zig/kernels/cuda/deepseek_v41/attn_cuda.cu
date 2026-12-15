@@ -63,10 +63,28 @@ __device__ __forceinline__ void mma(float (&d)[4], const uint4& a, uint32_t b0, 
     qmm_frag::mma_v(d, av, bv);
 }
 
-// two e4m3 bytes (low byte = the lower k) with their own scales -> bf16x2 (exact: e4m3 x 2^e is a bf16)
+// two e4m3 bytes (low byte = the lower k) with their own scales -> bf16x2 (exact: e4m3 x 2^e is a bf16).
+// sm_89+ converts with the hardware cvt; sm_80 (GA100, PR-5) runs the software twin: every e4m3 value
+// is an exact fp16 (no inf, subnormals 2^-9 x m exact), so bias 7->15 and mantissa 3->10 are shifts;
+// e4m3's NaN codes (0x7f, 0xff) keep the sign and become qNaNs, as c10's fp8->half does.
+__device__ __forceinline__ unsigned short e4m3_fp16(unsigned v) {
+    const unsigned short sign = static_cast<unsigned short>((v & 0x80) << 8);
+    const unsigned e = (v >> 3) & 15, m = v & 7;
+    if (e == 0) {                                            // subnormal: m x 2^-9, exact fp16 normals
+        constexpr unsigned short sub[8] = {0x0000, 0x1800, 0x1C00, 0x1E00, 0x2000, 0x2100, 0x2200, 0x2300};
+        return sign | sub[m];
+    }
+    if (e == 15 && m == 7) return sign | 0x7E00;             // NaN (sign preserved, c10 semantics)
+    return sign | ((e + 8) << 10) | (m << 7);                // normal: 448 max, no inf in e4m3
+}
 __device__ __forceinline__ uint32_t deq2(uint32_t two, float s0, float s1) {
+#if __CUDA_ARCH__ >= 890
     uint32_t h2;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two)));
+#else
+    const unsigned lo = two & 255, hi = (two >> 8) & 255;
+    const uint32_t h2 = static_cast<uint32_t>(e4m3_fp16(hi)) << 16 | e4m3_fp16(lo);
+#endif
     const __half2 h = *reinterpret_cast<const __half2*>(&h2);
     const __nv_bfloat162 b = __floats2bfloat162_rn(__fmul_rn(__low2float(h), s0), __fmul_rn(__high2float(h), s1));
     return *reinterpret_cast<const uint32_t*>(&b);
@@ -419,6 +437,10 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
     return cudaGetLastError();
 }
 
+// The split variant runs a chunk over a CLUSTER of P CTAs (sm_90+): the device pass below sm_90
+// omits the kernels (the sm_80 fatbin carries none) and dispatch's split 1/4 refuses; the host pass
+// keeps them so torch builds compile unchanged.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 #include "attn_split.cuh"
 
 template <int KW, bool ROWS, bool HAS_HI, int P>
@@ -458,12 +480,15 @@ template <int P> inline cudaError_t dispatch_split(const Args& a, int kw, bool r
     default: return launch_split<4, true, true, P>(a, s);
     }
 }
+#endif
 
 // split: 0 attn_kernel (the default launch), 1 / 4 split_kernel with that many CTAs a chunk (the same bits)
 inline cudaError_t dispatch(const Args& a, int kw, bool rows, bool has_hi, cudaStream_t stream, int split = 0) {
     if (a.R < 1 || a.H % BMQ || a.ring < WINDOW || (a.ring & (a.ring - 1))) return cudaErrorInvalidValue;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     if (split == 1) return dispatch_split<1>(a, kw, rows, has_hi, stream);
     if (split == 4) return dispatch_split<4>(a, kw, rows, has_hi, stream);
+#endif
     if (split != 0) return cudaErrorInvalidValue;
     switch ((kw == 4 ? 4 : 0) + (rows ? 2 : 0) + (has_hi ? 1 : 0)) {
     case 0: return launch_one<2, false, false>(a, stream);
@@ -475,6 +500,15 @@ inline cudaError_t dispatch(const Args& a, int kw, bool rows, bool has_hi, cudaS
     case 6: return launch_one<4, true, false>(a, stream);
     default: return launch_one<4, true, true>(a, stream);
     }
+}
+
+// PR-5's device contract: deq2's bf16x2 for every e4m3 code at one UE8M0 exponent field, the host
+// sweep compares against engram_rows.bf16(e4m3(code) x scale). 256 threads; the low byte is code
+// and the high byte 255-code, so both byte lanes see every value and the lane order is checked too.
+__global__ void deq2_sweep_kernel(uint32_t* out, int sc) {
+    const int c = threadIdx.x;
+    if (c >= 256) return;
+    out[c] = deq2(static_cast<uint32_t>(255 - c) << 8 | static_cast<uint32_t>(c), pow2b(sc), pow2b(sc));
 }
 
 }  // namespace dsv41_attn
@@ -547,6 +581,8 @@ template __global__ void dsv41_attn::attn_part_kernel<4, false, true>(dsv41_attn
 template __global__ void dsv41_attn::attn_part_kernel<4, true, false>(dsv41_attn::Args);
 template __global__ void dsv41_attn::attn_part_kernel<4, true, true>(dsv41_attn::Args);
 // dispatch_split's split_kernel<KW, ROWS, HAS_HI, P> at P 1 and 4 (a cluster of 4); P + 16: the partial-tile twins
+// (absent below sm_90 with the kernels above: the sm_80 fatbin carries no split symbols)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 template __global__ void dsv41_attn::split_kernel<2, false, false, 1>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, false, true, 1>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, true, false, 1>(dsv41_attn::Args);
@@ -579,3 +615,4 @@ template __global__ void dsv41_attn::split_kernel<4, false, false, 20>(dsv41_att
 template __global__ void dsv41_attn::split_kernel<4, false, true, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, false, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, true, 20>(dsv41_attn::Args);
+#endif

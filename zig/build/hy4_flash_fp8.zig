@@ -11,9 +11,11 @@ pub fn moduleShared(
     lanes: *std.Build.Module,
     tp_mod: *std.Build.Module,
     api: *std.Build.Module,
+    cfg_num: *std.Build.Module,
+    hash: *std.Build.Module,
 ) *std.Build.Module {
-    const hash = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize });
-    const cfg_num = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config_number.zig"), .target = target, .optimize = optimize });
+    // `cfg_num` and `hash` are the caller's one instance of deepseek_v41/config_number.zig and engram_hash.zig:
+    // this family and deepseek_v41's own serve engine (native/cuda.zig's registry) share the compilation.
     return b.createModule(.{
         .root_source_file = b.path("zig/src/families/hy4_flash/fp8_serve.zig"),
         .target = target,

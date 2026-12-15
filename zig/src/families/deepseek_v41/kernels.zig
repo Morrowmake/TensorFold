@@ -67,7 +67,7 @@ fn env(name: [:0]const u8) ?[]const u8 {
 }
 
 pub const Kernels = struct {
-    mods: [30]cuda.Module,
+    mods: [29]cuda.Module,
     kv_glue: kv_glue.Functions,
     exl3: exl3.Functions,
     dense: dense.Functions,
@@ -76,11 +76,19 @@ pub const Kernels = struct {
 
     /// Loads every module and resolves every instance the launches can use.
     pub fn load(ctx: *const cuda.Context) !Kernels {
-        if (try ctx.capability() < 90) return error.DeepSeekRequiresSm90;
+        const cap: u32 = @intCast(try ctx.capability());
+        // PR-5: attention and top-k run on sm_80 (their per-arch bodies below sm_90); the family's
+        // other kernels are sm_90 SASS. Below sm_80 nothing serves; on sm_80 the empty-fatbin knobs
+        // (topk_b, lin2) refuse naming themselves.
+        if (cap < 80) return error.DeepSeekRequiresSm90;
         if (!available) return error.BuiltWithoutKernels;
         const d = ctx.d;
+        if (cap < 90 and env("TF_DSV41_INDEX_BOUND") != null) {
+            std.log.scoped(.dsv41).err("TF_DSV41_INDEX_BOUND: topk_b.cu's row-bounded top-k is an sm_90 kernel; unset it on sm_80 (the default index bound needs no kernel)", .{});
+            return error.TopkBRequiresSm90;
+        }
         var k: Kernels = undefined;
-        const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
+        const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi };
         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
         var loaded: usize = 0;
         errdefer for (k.mods[0..loaded]) |*m| m.unload();
@@ -88,13 +96,17 @@ pub const Kernels = struct {
             k.mods[i] = try cuda.Module.load(d, img);
             loaded += 1;
         }
+        // topk_b's fatbin is empty below sm_90 (min_sm 90): its knob refused above, its slot null
+        var m_topk_b: ?cuda.Module = null;
+        errdefer if (m_topk_b) |*mb| mb.unload();
+        if (images.topk_b.len > 0) m_topk_b = try cuda.Module.load(d, images.topk_b);
         // the per-block shared memory opt-in (sm_120 / sm_121: 101,376 B): instances above it are refused one by one
         const optin: u32 = @intCast(try ctx.attribute(.max_shared_memory_per_block_optin));
         k.kv_glue = try kv_glue.Functions.resolve(k.mods[27]);
         k.exl3 = try exl3.Functions.resolve(k.mods[0], k.mods[1], k.mods[2], k.mods[3], k.mods[19], k.mods[24], k.mods[26], k.mods[28], optin);
         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
         const m = k.mods;
-        k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+        k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m_topk_b, optin, cap);
         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
         try k.loadLin2(d, blk: {
             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
@@ -107,6 +119,10 @@ pub const Kernels = struct {
     /// TF_DSV41_LIN2: lin2.cu's module and instances (dense.Ops); refused when the build has no lin2 fatbin.
     pub fn loadLin2(k: *Kernels, d: *const cuda.Driver, mode: dense.Lin2Mode) !void {
         if (!mode.lanes and !mode.linear and !mode.cluster) return;
+        if (k.ops.cap < 90) {
+            std.log.scoped(.dsv41).err("TF_DSV41_LIN2: lin2.cu's two-tile linears are sm_90 kernels; unset it on sm_80", .{});
+            return error.Lin2RequiresSm90;
+        }
         if (lin2_image.len == 0) return error.Lin2KernelNotBuilt;
         var m = try cuda.Module.load(d, lin2_image);
         errdefer m.unload();
@@ -195,12 +211,12 @@ test "DeepSeek refuses pre-cluster GPUs before loading any image" {
     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
     Fake.loads = 0;
     Fake.failed = false;
-    for ([_]u32{ 80, 86, 89 }) |sm| {
+    for ([_]u32{ 79, 75 }) |sm| {
         Fake.sm = sm;
         try std.testing.expectError(error.DeepSeekRequiresSm90, Kernels.load(&ctx));
         try std.testing.expectEqual(@as(usize, 0), Fake.loads);
     }
-    for ([_]u32{ 90, 100, 120, 121 }) |sm| {
+    for ([_]u32{ 80, 86, 89, 90, 100, 120, 121 }) |sm| {
         Fake.sm = sm;
         const before = Fake.loads;
         try std.testing.expectError(if (available) error.NotReady else error.BuiltWithoutKernels, Kernels.load(&ctx));
